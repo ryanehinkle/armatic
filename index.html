@@ -488,6 +488,10 @@
       </header>
       <div class="updates-scroll" tabindex="0" aria-label="Update history">
         <article class="updates-entry">
+          <div class="updates-entry-title">Fixed F&amp;B minimum deductions for non-Flex events</div>
+          <div class="updates-entry-date">December 10, 2026</div>
+        </article>
+        <article class="updates-entry">
           <div class="updates-entry-title">Fixed room rental incentives</div>
           <div class="updates-entry-date">December 10, 2026</div>
         </article>
@@ -5684,12 +5688,10 @@
         (sum,item)=>sum+moneyCents(item.additional),
         0
       );
-      const fbMinimumCents=isFlex
-        ? moneyCents(financial.categories["F&B Minimum"]||0)
-        : 0;
-      const totalCents=isFlex
-        ? grossTotalCents-fbMinimumCents
-        : grossTotalCents;
+      // A contracted F&B minimum is prepaid revenue regardless of event tag.
+      // Deduct it exactly once, including non-Flex events with a minimum.
+      const fbMinimumCents=moneyCents(financial.categories["F&B Minimum"]||0);
+      const totalCents=grossTotalCents-fbMinimumCents;
       const grossTotal=centsMoney(grossTotalCents);
       const fbMinimum=centsMoney(fbMinimumCents);
       const total=centsMoney(totalCents);
@@ -5762,7 +5764,8 @@
         items,
         grossTotal,
         fbMinimum,
-        flexAdjusted:isFlex&&fbMinimum>0.004,
+        // Retain the existing field for the card and PDF export calculation.
+        flexAdjusted:fbMinimum>0.004,
         total,
         subtotalCheck,
         toastServiceCharge,
