@@ -488,6 +488,10 @@
       </header>
       <div class="updates-scroll" tabindex="0" aria-label="Update history">
         <article class="updates-entry">
+          <div class="updates-entry-title">Fixed room rental incentives</div>
+          <div class="updates-entry-date">December 10, 2026</div>
+        </article>
+        <article class="updates-entry">
           <div class="updates-entry-title">Updated original PDF download names</div>
           <div class="updates-entry-date">November 17, 2026</div>
         </article>
@@ -1813,6 +1817,18 @@
                 }
               }
 
+              // Rebuild only Space Rental from the BEO on saved-day loads,
+              // so newly recognized discounts are applied once, not twice.
+              if(refreshedIncentiveRecords.some(record=>record.target==="Space Rental")){
+                const refreshedSpace=extractFinancials(rawLines,group.parsed.tags||[]);
+                if(Number(refreshedSpace.incentiveAdjustments["Space Rental"]||0)>0.004){
+                  originals["Space Rental"]=refreshedSpace.originalCategories["Space Rental"];
+                  categories["Space Rental"]=refreshedSpace.categories["Space Rental"];
+                  financial.detected=financial.detected||{};
+                  financial.detected["Space Rental"]=true;
+                }
+              }
+
               // Keep every incentive display internally consistent:
               // original contracted amount = discounted amount + incentive.
               for(const [label,rawAmount] of Object.entries(incentives)){
@@ -3042,7 +3058,9 @@
     function incentiveTargetFromText(text){
       const x=String(text||"").toLowerCase();
 
-      if(/\broom\s+rental\b|\bspace\s+rental\b/.test(x))return"Space Rental";
+      // Room Rental can wrap onto the next PDF line, leaving "Event Room"
+      // immediately before the quantity and unit price on the priced row.
+      if(/\b(?:room|space)\s+(?:rental|discount)\b|\bevent\s+room(?:\s+incentive\b|\s+\d+(?:\.\d+)?\s+usd\b|\s*$)/.test(x))return"Space Rental";
       if(
         /\bdigital\s+media\b|\bevent\s+media\b|\bmedia\s+discount\b|\bmedia\s+incentive\b|\bmarketing\s+partnerships?\b|\bmarketing\b/.test(x)
       )return"Digital Media";
