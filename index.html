@@ -488,6 +488,10 @@
       </header>
       <div class="updates-scroll" tabindex="0" aria-label="Update history">
         <article class="updates-entry">
+          <div class="updates-entry-title">Matched contracted Events Fees to Toast</div>
+          <div class="updates-entry-date">December 11, 2026</div>
+        </article>
+        <article class="updates-entry">
           <div class="updates-entry-title">Fixed F&amp;B minimum deductions for non-Flex events</div>
           <div class="updates-entry-date">December 10, 2026</div>
         </article>
@@ -1830,6 +1834,23 @@
                   categories["Space Rental"]=refreshedSpace.categories["Space Rental"];
                   financial.detected=financial.detected||{};
                   financial.detected["Space Rental"]=true;
+                }
+              }
+
+              // Migrate old saved days that grouped contracted Event Fees
+              // under Other Fees. Reparse only those two buckets, once.
+              if(!Object.prototype.hasOwnProperty.call(categories,"Events Fees")&&
+                Number(categories["Other Fees"]||0)>0.004){
+                const refreshedFees=extractFinancials(rawLines,group.parsed.tags||[]);
+                if(Number(refreshedFees.categories["Events Fees"]||0)>0.004){
+                  for(const label of ["Events Fees","Other Fees"]){
+                    categories[label]=refreshedFees.categories[label]||0;
+                    originals[label]=refreshedFees.originalCategories[label]||0;
+                    financial.detected=financial.detected||{};
+                    if(refreshedFees.detected[label])financial.detected[label]=true;
+                    else delete financial.detected[label];
+                  }
+                  financial.otherBreakdown=refreshedFees.otherBreakdown;
                 }
               }
 
@@ -3814,9 +3835,25 @@
         );
 
         if(remainingCharges>0.004){
-          categories["Other Fees"]+=remainingCharges;
-          detected["Other Fees"]=true;
-          otherBreakdown.push("Charges & Fees "+formatMoney(remainingCharges));
+          // Explicit Event Fees Toast items (e.g. rescheduling fees) belong
+          // in their own contracted bucket. Keep unrelated charges separate
+          // and never count more than the already reconciled section remainder.
+          const explicitEventFees=lineItems
+            .filter(item=>item.section==="Charges & Fees"&&
+              /\bevents?\s*[-–—]?\s*fees?\b|\breschedul(?:ing|e)\s+fee\b/i.test(item.line)&&
+              !/\bvoluntary\s+(?:gratuity|tip)\b/i.test(item.line))
+            .reduce((sum,item)=>sum+Math.max(0,Number(item.printedTotal??item.computedTotal)||0),0);
+          const eventFees=centsMoney(Math.min(moneyCents(remainingCharges),moneyCents(explicitEventFees)));
+          const otherCharges=centsMoney(moneyCents(remainingCharges)-moneyCents(eventFees));
+          if(eventFees>0.004){
+            categories["Events Fees"]=eventFees;
+            detected["Events Fees"]=true;
+          }
+          if(otherCharges>0.004){
+            categories["Other Fees"]+=otherCharges;
+            detected["Other Fees"]=true;
+            otherBreakdown.push("Charges & Fees "+formatMoney(otherCharges));
+          }
         }
       }
 
@@ -4500,7 +4537,7 @@
       const financeGrid=document.createElement("div");
       financeGrid.className="finance-grid";
 
-      const revenueOrder=["Food","Beverages","NA","F&B Minimum","Gameplay","Coach","Play It Forward","Retail","Labor","Equipment Rental","Space Rental","Digital Media","Other Fees"];
+      const revenueOrder=["Food","Beverages","NA","F&B Minimum","Gameplay","Coach","Play It Forward","Retail","Labor","Equipment Rental","Space Rental","Digital Media","Events Fees","Other Fees"];
       const revenueItems=revenueOrder
         .map(label=>({
           label,
@@ -5670,9 +5707,25 @@
       const isFlex=Array.isArray(parsed&&parsed.tags)&&parsed.tags.includes("Flex");
 
       if(recognized.has("Fees")){
-        const feeAmount=centsMoney(moneyCents(toast.Fees||0));
-
-        if(moneyCents(feeAmount)!==0){
+        const feeCents=moneyCents(toast.Fees||0);
+        const eventFeeBase=moneyCents(financial.categories["Events Fees"]||0);
+        // Flex fees may include unused F&B in addition to contracted event
+        // fees. Match the contracted portion first; keep the surplus as
+        // Unused F&B. Non-Flex fees compare directly to their contract.
+        const eventFeeActual=eventFeeBase>0
+          ? (isFlex?Math.min(feeCents,eventFeeBase):feeCents)
+          : 0;
+        if(eventFeeBase>0&&eventFeeActual!==eventFeeBase){
+          items.push({
+            label:"Events Fees",
+            actual:centsMoney(eventFeeActual),
+            contracted:centsMoney(eventFeeBase),
+            additional:centsMoney(eventFeeActual-eventFeeBase)
+          });
+        }
+        const remainingFeeCents=feeCents-eventFeeActual;
+        if(remainingFeeCents!==0){
+          const feeAmount=centsMoney(remainingFeeCents);
           items.push({
             label:isFlex?"Unused F&B":"Other",
             actual:feeAmount,
@@ -5710,7 +5763,7 @@
       // rather than a separately parsed hidden amount.
       const contractedCategorySubtotalCents=[
         "Food","Beverages","NA","F&B Minimum","Gameplay","Retail","Labor",
-        "Equipment Rental","Space Rental","Digital Media","Coach","Other Fees"
+        "Equipment Rental","Space Rental","Digital Media","Coach","Events Fees","Other Fees"
       ].reduce(
         (sum,label)=>sum+moneyCents(financial.categories[label]||0),
         0
@@ -6058,6 +6111,7 @@
         "Play It Forward":"PLAY IT FORWARD",
         "Unused F&B":"UNUSED F&B",
         Other:"OTHER",
+        "Events Fees":"EVENTS FEES",
         "Other Fees":"OTHER",
         "Admin Fee":"ADMIN"
       };
@@ -6551,6 +6605,7 @@
         "Play It Forward":"other",
         "Unused F&B":"unused-fb",
         Other:"other",
+        "Events Fees":"other-fees",
         "Other Fees":"other-fees",
         "Admin Fee":"admin-fee"
       };
