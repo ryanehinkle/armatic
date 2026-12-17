@@ -246,6 +246,7 @@
     .ar-item.lbw{border-left-color:#ef9dbd}.ar-item.lbw .ar-item-label{color:#f0a9c4}
     .ar-item.na{border-left-color:#7fd5d0}.ar-item.na .ar-item-label{color:#92ddd8}
     .ar-item.gameplay{border-left-color:#8ed39c}.ar-item.gameplay .ar-item-label{color:#9bdbaa}
+    .ar-item.arcade{border-left-color:#efad78}.ar-item.arcade .ar-item-label{color:#f4bc91}
     .ar-item.retail{border-left-color:#c7a8eb}.ar-item.retail .ar-item-label{color:#cfb6ec}
     .ar-item.labor{border-left-color:#e2c27d}.ar-item.labor .ar-item-label{color:#e8cb8e}
     .ar-item.event-space-rental{border-left-color:#b79de7}.ar-item.event-space-rental .ar-item-label{color:#c3aceb}
@@ -487,6 +488,10 @@
         <button id="updatesClose" class="modal-button updates-close" type="button" aria-label="Close updates">×</button>
       </header>
       <div class="updates-scroll" tabindex="0" aria-label="Update history">
+        <article class="updates-entry">
+          <div class="updates-entry-title">Added Arcade support for BEOs and Toast</div>
+          <div class="updates-entry-date">December 17, 2026</div>
+        </article>
         <article class="updates-entry">
           <div class="updates-entry-title">Matched contracted Events Fees to Toast</div>
           <div class="updates-entry-date">December 11, 2026</div>
@@ -1865,6 +1870,35 @@
               }
 
               financial.originalCategories=originals;
+
+              // Reparse affected older saves so the Arcade split and any
+              // corresponding incentive are applied exactly once.
+              if(rawLines.some(line=>/\barcade\b/i.test(line))){
+                const refreshed=extractFinancials(rawLines,group.parsed.tags||[]);
+                if(refreshed.originalCategories.Arcade>0.004){
+                  group.parsed.financial=refreshed;
+                  group.arcadeRefreshed=true;
+                }
+              }
+            }
+
+            // Old CSV saves retain raw sales rows. Rebuild them with Arcade
+            // recognized rather than preserving the former Other Fees mapping.
+            const savedCsvRows=currentToastByEvent.get(String(group.parsed.eventCard||"").trim());
+            if(group.toastData?.__source==="csv"&&savedCsvRows?.length&&
+              !Object.prototype.hasOwnProperty.call(group.toastData,"Arcade")&&
+              (savedCsvRows.some(row=>mapToastCsvCategory(row.category)==="Arcade")||
+                Number(group.parsed.financial?.originalCategories?.Arcade||0)>0.004)){
+              group.toastData=makeToastDataFromCsvRows(savedCsvRows);
+              group.arcadeRefreshed=true;
+            }else if(group.toastData&&
+              !Object.prototype.hasOwnProperty.call(group.toastData,"Arcade")&&
+              Number(group.parsed.financial?.originalCategories?.Arcade||0)>0.004){
+              // Old screenshot scans never stored the raw image or OCR text.
+              // Ask for a new screenshot instead of inventing an Arcade sale.
+              group.toastData=null;
+              group.arComparison=null;
+              group.needsArcadeRescan=true;
             }
 
             if(group.toastData){
@@ -1921,7 +1955,13 @@
           );
 
           eventsGrid.appendChild(card);
-          restoreGroupUi(group,snapshot.groups[index]?.ui);
+          if(group.needsArcadeRescan){
+            group.ui.scanLog.textContent="Paste the Toast screenshot again to recognize Arcade.";
+            group.ui.scanLog.classList.add("visible");
+          }else{
+            restoreGroupUi(group,snapshot.groups[index]?.ui);
+            if(group.arcadeRefreshed&&group.arComparison)updateSubtotalCheck(group.ui.subtotalCheck,group.arComparison);
+          }
         }
 
         recapUploadButton.disabled=currentGroups.length===0;
@@ -2985,7 +3025,7 @@
         }
 
         if(section!=="Gameplay")continue;
-        if(!/\bteam\s*building\b|\bteambuilding\b/i.test(line))continue;
+        if(!/\bteam\s*building\b|\bteambuilding\b/i.test(line)||/\barcade\b/i.test(line))continue;
 
         const item=extractLineItem(line,"Gameplay");
         if(!item)continue;
@@ -2998,6 +3038,95 @@
       }
 
       return total;
+    }
+
+    function extractArcadeContractedTotals(lines){
+      const fromParents={};
+      let total=0;
+      let section="";
+      let arcadeRows=0;
+      let pendingArcade=0;
+      let previousItem=null;
+      let foundLeaderboard=false;
+
+      function flush(parent,explicitTotal=null){
+        if(explicitTotal!==null){
+          // A standalone Arcade subtotal already includes its rows.
+          total+=explicitTotal;
+        }else if(arcadeRows>0){
+          total+=arcadeRows;
+          if(parent&&parent!=="Arcade"){
+            fromParents[parent]=(fromParents[parent]||0)+arcadeRows;
+          }
+        }
+        arcadeRows=0;
+        pendingArcade=0;
+        previousItem=null;
+      }
+
+      function parentCategory(label){
+        if(section==="Asset"&&foundLeaderboard)return"Gameplay";
+        if(["Equipment Rental","Labor","Space Rental","Digital Media"].includes(section))return section;
+        if(section==="Charges & Fees")return"Other Fees";
+        return label?mapRevenueCategory(label):(section==="Asset"?"Other Fees":section);
+      }
+
+      for(const rawLine of lines){
+        const line=clean(rawLine);
+        const nextSection=detectProductSection(line);
+        if(nextSection){
+          flush(parentCategory());
+          section=nextSection;
+          foundLeaderboard=false;
+          continue;
+        }
+
+        if(section==="Incentives")continue;
+        if(/^(?:BILLING SUMMARY|PAYMENT SUMMARY|EVENT NOTES|IMPORTANT REMINDERS|INTERNAL NOTES)\b/i.test(line)){
+          flush(parentCategory());
+          section="";
+          foundLeaderboard=false;
+          continue;
+        }
+
+        if(/\blive\s+leaderboard\b/i.test(line))foundLeaderboard=true;
+        const totalMatch=line.match(/^(.+?)\s+TOTAL\s*:\s*USD\s*(-?[\d,.]+)/i);
+        if(totalMatch){
+          const label=totalMatch[1];
+          const amount=Math.abs(parseMoney(totalMatch[2])||0);
+          flush(parentCategory(label),/\barcade\b/i.test(label)?amount:null);
+          section="";
+          foundLeaderboard=false;
+          continue;
+        }
+
+        const item=extractLineItem(line,section);
+        if(item){
+          const isArcade=/\barcade\b/i.test(line)||pendingArcade>0||section==="Arcade";
+          const amount=Math.max(0,Number(item.printedTotal??item.computedTotal)||0);
+          if(isArcade)arcadeRows+=amount;
+          previousItem={line,amount,isArcade};
+          pendingArcade=0;
+        }else if(!section&&/^Arcade(?:\s+Game\s*Play)?$/i.test(line)){
+          section="Arcade";
+        }else if(previousItem&&/^(?:Event\s+)?Arcade\s+Card$/i.test(line)&&
+          (previousItem.isArcade||/\bEvent\s+\d+(?:\.\d+)?\s+USD\b/i.test(previousItem.line))){
+          // A Toast item can wrap onto the line BELOW its priced row:
+          // "Event" appears alongside the quantity, "Arcade Card" below.
+          if(!previousItem.isArcade)arcadeRows+=previousItem.amount;
+          previousItem=null;
+          pendingArcade=0;
+        }else if(section&&/\barcade\b/i.test(line)){
+          // Product / Toast item names can also wrap above the priced row.
+          pendingArcade=2;
+          previousItem=null;
+        }else{
+          if(pendingArcade>0)pendingArcade--;
+          previousItem=null;
+        }
+      }
+      flush(parentCategory());
+      return{total,fromParents};
     }
 
     function extractLineItem(line,section){
@@ -3082,6 +3211,8 @@
 
     function incentiveTargetFromText(text){
       const x=String(text||"").toLowerCase();
+
+      if(/\barcade\b/i.test(x))return"Arcade";
 
       // Room Rental can wrap onto the next PDF line, leaving "Event Room"
       // immediately before the quantity and unit price on the priced row.
@@ -3352,6 +3483,8 @@
         if(totalMatch){
           const amount=Math.abs(parseMoney(totalMatch[2])||0);
 
+          if(/\barcade\b/i.test(totalMatch[1]))continue;
+
           if(section==="Equipment Rental"){
             equipmentSectionTotal+=amount;
             foundEquipmentSection=true;
@@ -3395,6 +3528,7 @@
         Beverages:0,
         NA:0,
         Gameplay:0,
+        Arcade:0,
         Retail:0,
         Labor:0,
         "Equipment Rental":0,
@@ -3461,14 +3595,16 @@
               continue;
             }
 
-            if(section==="Charges & Fees"){
+            if(section==="Charges & Fees"&&!/\barcade\b/i.test(rawLabel)){
               chargesFeesTotal=amount;
               continue;
             }
 
             let category;
 
-            if(section==="Asset"&&assetHasLeaderboard){
+            if(/\barcade\b/i.test(rawLabel)){
+              category="Arcade";
+            }else if(section==="Asset"&&assetHasLeaderboard){
               category="Gameplay";
             }else if(section==="Equipment Rental"){
               category="Equipment Rental";
@@ -3862,6 +3998,19 @@
         detected["Play It Forward"]=true;
       }
 
+      // Arcade is a separate Toast sales category even when the BEO lists
+      // it inside Game Enhancement / Gameplay or another product section.
+      // Reclassify before applying incentives so Gameplay discounts stay put.
+      const arcade=extractArcadeContractedTotals(lines);
+      if(arcade.total>0.004){
+        for(const [parent,amount] of Object.entries(arcade.fromParents)){
+          categories[parent]=Math.max(0,Number(categories[parent]||0)-amount);
+          if(categories[parent]<0.005)delete detected[parent];
+        }
+        categories.Arcade=arcade.total;
+        detected.Arcade=true;
+      }
+
       const originalCategories={...categories};
       const incentiveAdjustments={};
 
@@ -3926,6 +4075,7 @@
     function mapRevenueCategory(label){
       const x=label.toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
 
+      if(/\barcade\b/.test(x))return"Arcade";
       if(/\bnon alcoholic\b|\bna beverage\b|\bna beverages\b/.test(x))return"NA";
       if(/\bequipment rental\b|\blimited inventory\b/.test(x))return"Equipment Rental";
       if(/\bevent space rental\b|\bspace rental\b/.test(x))return"Space Rental";
@@ -4537,7 +4687,7 @@
       const financeGrid=document.createElement("div");
       financeGrid.className="finance-grid";
 
-      const revenueOrder=["Food","Beverages","NA","F&B Minimum","Gameplay","Coach","Play It Forward","Retail","Labor","Equipment Rental","Space Rental","Digital Media","Events Fees","Other Fees"];
+      const revenueOrder=["Food","Beverages","NA","F&B Minimum","Gameplay","Arcade","Coach","Play It Forward","Retail","Labor","Equipment Rental","Space Rental","Digital Media","Events Fees","Other Fees"];
       const revenueItems=revenueOrder
         .map(label=>({
           label,
@@ -4845,6 +4995,7 @@
       if(x==="food")return"Food";
       if(x==="donations"||x==="donation")return"Donations";
       if(x==="game play"||x==="gameplay")return"Gameplay";
+      if(x==="arcade")return"Arcade";
       if(x==="event drink package"||x==="drink package"||x==="beverage package")return"Beverages";
       if(x==="admin fee")return"Admin Fee";
       if(x==="service charge")return"Service Charge";
@@ -4875,6 +5026,7 @@
         LBW:0,
         NA:0,
         Gameplay:0,
+        Arcade:0,
         Retail:0,
         Labor:0,
         "Equipment Rental":0,
@@ -5359,6 +5511,7 @@
         LBW:0,
         NA:0,
         Gameplay:0,
+        Arcade:0,
         Retail:0,
         Labor:0,
         "Equipment Rental":0,
@@ -5384,6 +5537,7 @@
         {label:"Donations",patterns:[/\bDonat[i1l][o0]ns?\b/i]},
         {label:"Beverages",patterns:[/\bEvent\s+Drink\s+Package\b/i,/\bDrink\s+Package\b/i,/\bBeverage\s+Package\b/i]},
         {label:"Gameplay",patterns:[/\bGame\s*Play\b/i,/\bGameplay\b/i]},
+        {label:"Arcade",patterns:[/\bArcade\b/i]},
         {label:"Equipment Rental",patterns:[/\bEvent\s*[-–—]?\s*Equipment\s+Rental\b/i,/\bEquipment\s+Rental\b/i]},
         {label:"Space Rental",patterns:[/\bEvent\s*[-–—]?\s*Space\s+Rental\b/i,/\bSpace\s+Rental\b/i]},
         {label:"Digital Media",patterns:[/\bMarketing\s+Partnerships?\b/i,/\bDigital\s+Media\b/i]},
@@ -5421,7 +5575,10 @@
         const hit=hits[i];
         const next=hits[i+1];
         const end=next?next.index:Math.min(flat.length,hit.index+240);
-        const segment=flat.slice(hit.index+hit.length,end);
+        let segment=flat.slice(hit.index+hit.length,end);
+        if(hit.label==="Arcade"){
+          segment=segment.split(/\btota(?:l|1|!)(?=\s+\d)/i)[0];
+        }
 
         // These two short rows use their own row-bounded parser below.
         // Flat matching can otherwise mistake a later Total for Food.
@@ -5506,9 +5663,10 @@
       // When Beer, Liquor, and Wine are all present, L/B/W must reconcile
       // against the authoritative Toast Total Net Sales. This prevents one
       // slightly misread alcohol row from producing a partial/wrong LBW total.
-      if(totalNetSales!==null&&hasAllAlcoholLabels(source)){
+      if(totalNetSales!==null&&hasAllAlcoholLabels(source)&&
+        (!/\barcade\b/i.test(source)||recognized.has("Arcade"))){
         const nonAlcoholLabels=[
-          "Food","Donations","Beverages","NA","Gameplay","Retail","Labor",
+          "Food","Donations","Beverages","NA","Gameplay","Arcade","Retail","Labor",
           "Equipment Rental","Space Rental","Digital Media","Coach",
           "Fees","Other Fees","Voluntary Tip","Service Charge","Admin Fee"
         ];
@@ -5528,7 +5686,7 @@
 
       if(totalNetSales===null&&recognized.size){
         const reconstructLabels=[
-          "Food","Donations","Beverages","LBW","NA","Gameplay","Retail","Labor",
+          "Food","Donations","Beverages","LBW","NA","Gameplay","Arcade","Retail","Labor",
           "Equipment Rental","Space Rental","Digital Media","Coach",
           "Fees","Other Fees","Voluntary Tip","Service Charge","Admin Fee"
         ];
@@ -5578,6 +5736,7 @@
       if(/^food\b/.test(x))return"Food";
       if(/^donations?\b/.test(x))return"Donations";
       if(/^event\s+drink\s+package\b|^drink\s+package\b|^beverage\s+package\b/.test(x))return"Beverages";
+      if(/^arcade\b/.test(x))return"Arcade";
       if(/^game\s*play\b|^gameplay\b/.test(x))return"Gameplay";
       if(/^retail\b/.test(x))return"Retail";
       if(/^event\s*-\s*labou?r\b|^labou?r\b/.test(x))return"Labor";
@@ -5639,6 +5798,7 @@
         LBW:Number(financial.categories.LBW||0),
         NA:Number(financial.categories.NA||0),
         Gameplay:Number(financial.categories.Gameplay||0),
+        Arcade:Number(financial.categories.Arcade||0),
         Retail:Number(financial.categories.Retail||0),
         Labor:Number(financial.categories.Labor||0),
         "Equipment Rental":Number(financial.categories["Equipment Rental"]||0),
@@ -5679,13 +5839,15 @@
       }
 
       const expectedLabels=[
-        "Food","Donations","NA","Gameplay","Retail","Labor",
+        "Food","Donations","NA","Gameplay","Arcade","Retail","Labor",
         "Equipment Rental","Space Rental","Digital Media","Coach",
         "Other Fees","Voluntary Tip","Admin Fee"
       ];
 
       for(const label of expectedLabels){
-        if(!recognized.has(label))continue;
+        // A contracted Arcade sale with no Toast row is a shortfall.
+        // If OCR missed the row, the subtotal check can flag the discrepancy.
+        if(!recognized.has(label)&&!(label==="Arcade"&&contracted.Arcade>0.004))continue;
 
         const actual=centsMoney(moneyCents(toast[label]||0));
         const base=centsMoney(moneyCents(contracted[label]||0));
@@ -5762,7 +5924,7 @@
       // Base the check on the category totals actually shown in Contracted,
       // rather than a separately parsed hidden amount.
       const contractedCategorySubtotalCents=[
-        "Food","Beverages","NA","F&B Minimum","Gameplay","Retail","Labor",
+        "Food","Beverages","NA","F&B Minimum","Gameplay","Arcade","Retail","Labor",
         "Equipment Rental","Space Rental","Digital Media","Coach","Events Fees","Other Fees"
       ].reduce(
         (sum,label)=>sum+moneyCents(financial.categories[label]||0),
@@ -6102,6 +6264,7 @@
         NA:"NA",
         Food:"FOOD",
         Gameplay:"GAMEPLAY",
+        Arcade:"ARCADE",
         Retail:"RETAIL",
         Labor:"LABOR",
         "Equipment Rental":"EQUIPMENT",
@@ -6226,7 +6389,7 @@
         .filter(item=>
           booking &&
           item.y<booking.y-4 &&
-          /^(?:Asset|Beverages?|Food|Gameplay|Game Enhancement|Retail|Labor|Limited Inventory|Equipment Rental|Event Space Rental|Space Rental|Digital Media|Incentives?)$/i.test(item.text)
+          /^(?:Asset|Beverages?|Food|Gameplay|Game Enhancement|Arcade|Retail|Labor|Limited Inventory|Equipment Rental|Event Space Rental|Space Rental|Digital Media|Incentives?)$/i.test(item.text)
         )
         .sort((a,b)=>b.y-a.y)[0]||null;
 
@@ -6596,6 +6759,7 @@
         LBW:"lbw",
         NA:"na",
         Gameplay:"gameplay",
+        Arcade:"arcade",
         Retail:"retail",
         Labor:"labor",
         "Equipment Rental":"equipment-rental",
