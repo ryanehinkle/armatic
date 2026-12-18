@@ -489,6 +489,10 @@
       </header>
       <div class="updates-scroll" tabindex="0" aria-label="Update history">
         <article class="updates-entry">
+          <div class="updates-entry-title">Fixed contracted food totals for dietary placeholders</div>
+          <div class="updates-entry-date">December 18, 2026</div>
+        </article>
+        <article class="updates-entry">
           <div class="updates-entry-title">Added Arcade support for BEOs and Toast</div>
           <div class="updates-entry-date">December 17, 2026</div>
         </article>
@@ -1880,6 +1884,12 @@
                   group.arcadeRefreshed=true;
                 }
               }
+
+              // Repair Food/NA on saved days without disturbing any other
+              // contracted categories or the original Toast values.
+              if(refreshDietaryFoodPlaceholderCategories(group.parsed.financial,rawLines,group.parsed.tags||[])){
+                group.foodPlaceholderRefreshed=true;
+              }
             }
 
             // Old CSV saves retain raw sales rows. Rebuild them with Arcade
@@ -1960,7 +1970,7 @@
             group.ui.scanLog.classList.add("visible");
           }else{
             restoreGroupUi(group,snapshot.groups[index]?.ui);
-            if(group.arcadeRefreshed&&group.arComparison)updateSubtotalCheck(group.ui.subtotalCheck,group.arComparison);
+            if((group.arcadeRefreshed||group.foodPlaceholderRefreshed)&&group.arComparison)updateSubtotalCheck(group.ui.subtotalCheck,group.arComparison);
           }
         }
 
@@ -3436,6 +3446,15 @@
       );
     }
 
+    function isDietaryFoodPlaceholderRow(text){
+      const x=String(text||"");
+      if(/\bdietary\s+restrictions?\b|\bfood\s+placeholder\b/i.test(x))return true;
+      // A wrapped "Food Placeholder" check name can leave just "Food N/A"
+      // on the priced row. Keep explicitly labeled beverage sales separate.
+      return /\bfood\s+n\s*\/\s*a\s+\d+(?:\.\d+)?\s+USD\b/i.test(x)&&
+        !isEventNABeverageRow(x)&&!/\bn\s*\/\s*a\s+bev|\bnon[- ]?alcoholic\b/i.test(x);
+    }
+
     function hasNABeverageText(text){
       return(
         /\bn\s*\/\s*a\b/i.test(text) ||
@@ -3776,7 +3795,10 @@
           Boolean(item.isFlexMinimum) ||
           isFlexMinimumText(item.line) ||
           (tags.includes("Flex")&&/\bminimum\b/i.test(item.line));
-        const isNA=!isMinimum&&hasNABeverageText(item.line);
+        // "N/A" is also a Toast item-name placeholder for special meals.
+        // These priced Food rows are already included in Food TOTAL.
+        const isFoodPlaceholder=parent==="Food"&&isDietaryFoodPlaceholderRow(item.line);
+        const isNA=!isMinimum&&!isFoodPlaceholder&&hasNABeverageText(item.line);
 
         if(isYouth){
           youthFood+=item.computedTotal;
@@ -4070,6 +4092,40 @@
         payments,
         outstanding
       };
+    }
+
+    function refreshDietaryFoodPlaceholderCategories(financial,lines,tags){
+      if(!financial?.categories)return false;
+      let section="";
+      const hasPlaceholder=lines.some(rawLine=>{
+        const line=clean(rawLine);
+        const heading=detectProductSection(line);
+        if(heading)section=heading;
+        return section==="Food"&&isDietaryFoodPlaceholderRow(line)&&
+          hasNABeverageText(line)&&Boolean(extractLineItem(line,section));
+      });
+      if(!hasPlaceholder)return false;
+
+      const refreshed=extractFinancials(lines,tags);
+      const labels=["Food","NA"];
+      if(!labels.some(label=>
+        moneyCents(financial.categories[label]||0)!==moneyCents(refreshed.categories[label]||0)||
+        moneyCents(financial.originalCategories?.[label]??financial.categories[label]??0)!==moneyCents(refreshed.originalCategories[label]||0)
+      ))return false;
+
+      financial.originalCategories=financial.originalCategories||{...financial.categories};
+      financial.incentiveAdjustments=financial.incentiveAdjustments||{};
+      financial.detected=financial.detected||{};
+
+      for(const label of labels){
+        financial.categories[label]=refreshed.categories[label]||0;
+        financial.originalCategories[label]=refreshed.originalCategories[label]||0;
+        if(refreshed.incentiveAdjustments[label])financial.incentiveAdjustments[label]=refreshed.incentiveAdjustments[label];
+        else delete financial.incentiveAdjustments[label];
+        if(refreshed.detected[label])financial.detected[label]=true;
+        else delete financial.detected[label];
+      }
+      return true;
     }
 
     function mapRevenueCategory(label){

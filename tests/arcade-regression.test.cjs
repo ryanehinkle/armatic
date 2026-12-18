@@ -171,3 +171,84 @@ if(process.env.BASELINE){
 }
 
 console.log('Arcade and existing-category regression checks passed.');
+
+// Dietary food placeholders have a literal N/A Toast item name, not an NA
+// beverage sale. Reproduce the 3F Construction BEO from the provided images.
+const dietaryContract=[
+  'Gameplay','Gameplay TOTAL: USD 840.00',
+  'Beverages','Fountain Drinks Event N/A Bev 28 USD 0.00 USD 0.00',
+  'Beverages TOTAL: USD 0.00',
+  'Food',
+  'Taste of Topgolf - Choose 6 Taste of Event Food 27 USD 40.00 Per Guest USD 1,080.00',
+  'Texas Brisket Slider - Upgrade Option Texas Event Food 27 USD 1.00 Per Guest USD 27.00',
+  'All-American Sliders - additional item All- Event Food 27 USD 8.00 Per Guest USD 216.00',
+  'Hawaiian Chicken Skewers - additional Hawaiian Event Food 27 USD 7.00 Per Guest USD 189.00',
+  'Dietary Restriction - Guest will order Food N/A 1 USD 40.00 Per Guest USD 40.00',
+  'meal upon arrival Placeholder',
+  'Food TOTAL: USD 1,552.00',
+  'Game Enhancement','Live Leaderboard (per bay) Live Event 5 USD 20.00 Per Bay USD 100.00',
+  'Game Enhancement TOTAL: USD 100.00',
+  'Subtotal Taxes Service Charge Admin Fee Total Charges',
+  'USD 2,492.00 USD 145.89 USD 279.36 USD 77.60 USD 2,994.85'
+];
+const dietaryToast=[
+  ['Food',1552],['Game Play',940],['Beer',646.67],['N/A Bev',60.88],['Admin Fee',77.60]
+].map(([category,netSales])=>({category,netSales}));
+const dietary=run('extractFinancials(input,["Buffet"])',dietaryContract);
+assert.equal(dietary.categories.Food,1552);
+assert.equal(dietary.categories.NA,0);
+assert.equal(dietary.categories.Gameplay,940);
+assert.equal(dietary.subtotal,2492);
+const dietaryAR=run('compareAdditionalRevenue(makeToastDataFromCsvRows(input.rows),extractFinancials(input.contract,["Buffet"]),{tags:["Buffet"]})',{rows:dietaryToast,contract:dietaryContract});
+assert.equal(dietaryAR.total,707.55);
+assert.equal(dietaryAR.subtotalCheck.pass,true);
+assert.deepEqual(dietaryAR.items.map(item=>item.label),['LBW','NA']);
+
+// Dietary meals remain in the food section even with no beverage section,
+// and other actual NA beverages are still split out.
+for(const row of [
+  'Dietary Restriction - Guest will order Food N/A 1 USD 40.00 USD 40.00',
+  'Special Meal Food Placeholder N/A 1 USD 40.00 USD 40.00',
+  'Special Meal Food N/A 1 USD 40.00 USD 40.00'
+]){
+  const lines=['Food','Buffet Event Food 1 USD 100.00 USD 100.00',row,
+    'Soda Event N/A Bev 1 USD 20.00 USD 20.00','Food TOTAL: USD 160.00'];
+  const f=run('extractFinancials(input)',lines);
+  assert.equal(f.categories.Food,140,row);
+  assert.equal(f.categories.NA,20,row);
+}
+const naControl=['Food','Soda Event N/A Bev 1 USD 25.00 USD 25.00','Food TOTAL: USD 25.00'];
+const na=run('extractFinancials(input)',naControl);
+assert.equal(na.categories.Food,0);
+assert.equal(na.categories.NA,25);
+const regularBeverages=['Beverages','Event N/A Bev 2 USD 10.00 USD 20.00',
+  'Event LBW 1 USD 50.00 USD 50.00','Beverages TOTAL: USD 70.00'];
+const beverages=run('extractFinancials(input)',regularBeverages);
+assert.equal(beverages.categories.NA,20);
+assert.equal(beverages.categories.Beverages,50);
+const minimum=['Food','F&B Minimum 1 USD 150.00 USD 150.00','Food TOTAL: USD 150.00'];
+assert.equal(run('extractFinancials(input,["Flex"])',minimum).categories['F&B Minimum'],150);
+
+// Loading an older .armatic file corrects just the two affected buckets,
+// keeps the Gameplay total unchanged and is idempotent.
+const migrated=run(`(()=>{
+  const f=extractFinancials(input,["Buffet"]);
+  f.categories.Food=1512;
+  f.originalCategories.Food=1512;
+  const first=refreshDietaryFoodPlaceholderCategories(f,input,["Buffet"]);
+  const second=refreshDietaryFoodPlaceholderCategories(f,input,["Buffet"]);
+  return {f,first,second};
+})()`,dietaryContract);
+assert.equal(migrated.first,true);
+assert.equal(migrated.second,false);
+assert.deepEqual(migrated.f,dietary);
+
+if(process.env.FOOD_BASELINE){
+  const before=loadParser(process.env.FOOD_BASELINE);
+  const previous=before('extractFinancials(input,["Buffet"])',dietaryContract);
+  assert.equal(previous.categories.Food,1512); // Confirm the original bug.
+  for(const lines of [...legacy,contract,naControl,regularBeverages,minimum,...variants]){
+    assert.deepEqual(run('extractFinancials(input)',lines),before('extractFinancials(input)',lines));
+  }
+}
+console.log('Dietary-placeholder, NA beverage, saved-session, and AR regression checks passed.');
